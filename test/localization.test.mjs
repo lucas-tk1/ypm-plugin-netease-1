@@ -222,14 +222,15 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
   };
   const home = await r.plugin.home();
   const modes = home.sections.find((s) => s.style === "modes").modes;
-  // 大卡：每日推荐 + 推荐歌单；小行：心动模式 / 我喜欢的音乐 / 最近播放，正好填满一行
-  assert.equal(modes.length, 5);
+  // 大卡：每日推荐 + 推荐歌单；小行：心动模式 / 我喜欢的音乐 / 最近播放 / 私人漫游
+  assert.equal(modes.length, 6);
   assert.equal(modes[0].tracks.map((t) => t.id).join(","), "1,2");
   assert.equal(modes[1].playlist, "77");
   assert.equal(modes[2].station, "heartbeat");
   assert.equal(modes[3].playlist, "7");
   assert.equal(modes[3].imageUrl, "http://p1.music.126.net/liked.jpg");
   assert.equal(modes[4].tracks.map((t) => t.id).join(","), "5");
+  assert.equal(modes[5].station, "roam");
   // 大卡用掉的推荐歌单不再重复出现在下面的歌单架里
   assert.equal(home.sections.find((s) => s.style === "shelf").playlists.map((p) => p.id).join(","), "88");
   // 有日推大卡时不再重复放每日推荐链接
@@ -796,4 +797,111 @@ test("旧的分类分页链接重定向进歌单广场", async () => {
   assert.equal(page.title, "歌单广场");
   assert.equal(page.filters[0].find((c) => c.selected).title, "华语");
   assert.ok(page.tabs.find((t) => t.page === "square").selected);
+});
+
+test("首页接入客户端推荐流：为你推荐、雷达歌单、榜单精选", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42", name: "测试用户" });
+  const track = (id, name) => ({
+    id, name, ar: [{ id: 1, name: "歌手" }],
+    al: { id: 2, name: "专辑", picUrl: "http://p1.music.126.net/a.jpg" }, dt: 1000,
+  });
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/homepage/block/page")) {
+      return { code: 200, data: { blocks: [
+        { blockCode: "HOMEPAGE_BLOCK_PLAYLIST_RCMD", creatives: [{ resources: [
+          { resourceId: 77, uiElement: { mainTitle: { title: "流内歌单" }, image: { imageUrl: "http://p1.music.126.net/feed.jpg" } }, resourceExtInfo: { playCount: 100 } },
+        ] }] },
+        { blockCode: "HOMEPAGE_BLOCK_STYLE_RCMD", uiElement: { subTitle: { title: "按你口味推荐" } }, creatives: [{ resources: [
+          { resourceId: 201, uiElement: {}, resourceExtInfo: { songData: track(201, "口味一"), songPrivilege: { st: 0 } } },
+        ] }] },
+        { blockCode: "HOMEPAGE_BLOCK_MGC_PLAYLIST", uiElement: { subTitle: { title: "猜你喜欢" } }, creatives: [{ resources: [
+          { resourceId: 301, uiElement: { mainTitle: { title: "华语私人雷达 | 每日更新35首" }, image: { imageUrl: "http://p1.music.126.net/radar.jpg" } }, resourceExtInfo: {} },
+        ] }] },
+      ] } };
+    }
+    if (payload.limit === 24) return { code: 200, result: [{ id: 88, name: "推荐歌单二", picUrl: "http://p1.music.126.net/b.jpg", creator: { nickname: "网易云" } }] };
+    if (payload.uid === "42") return { code: 200, playlist: [{ id: 7, specialType: 5 }] };
+    if (payload.uid === "1463586082") {
+      return { code: 200, playlist: [
+        { id: 301, name: "华语私人雷达 | 最懂你的华语推荐", coverImgUrl: "http://p1.music.126.net/radar.jpg", playCount: 9e6 },
+        { id: 302, name: "宝藏雷达 | 每日更新", coverImgUrl: "http://p1.music.126.net/r2.jpg", playCount: 1e6 },
+      ] };
+    }
+    if (String(payload.id) === "3136952023") return { code: 200, playlist: { tracks: [track(1, "雷达第一首")], coverImgUrl: "http://p1.music.126.net/pr.jpg" } };
+    if (url.endsWith("/eapi/toplist/detail")) {
+      return { code: 200, list: [{ id: 5, name: "飙升榜", updateFrequency: "每天更新", tracks: [{ first: "榜一", second: "歌手" }] }] };
+    }
+    if (url.endsWith("/eapi/v3/song/detail")) {
+      return { code: 200, songs: JSON.parse(payload.c).map((x) => ({ id: x.id, name: `歌曲${x.id}`, ar: [], al: {}, dt: 1000 })), privileges: [] };
+    }
+    if (payload.limit === 50) return { code: 200, data: { list: [] } };
+    return { code: 200, data: { dailySongs: [track(1, "日推一")] } };
+  };
+  const home = await r.plugin.home();
+  // 为你推荐：用 feed 的块标题，歌曲详情补齐
+  const songs = home.sections.find((s) => s.style === "songs");
+  assert.equal(songs.title, "按你口味推荐");
+  assert.equal(songs.tracks[0].name, "歌曲201");
+  // 雷达歌单：feed 在前、官方账号补齐、按 | 拆名、去重
+  const radar = home.sections.find((s) => s.title === "猜你喜欢");
+  assert.equal(radar.style, "shelf");
+  assert.equal(JSON.stringify(radar.playlists.map((p) => p.id)), JSON.stringify(["301", "302"]));
+  assert.equal(radar.playlists[0].name, "华语私人雷达");
+  assert.equal(radar.playlists[0].subtitle, "每日更新35首");
+  assert.equal(radar.playlists[1].subtitle, "每日更新");
+  // 榜单精选带前三名
+  const charts = home.sections.find((s) => s.style === "charts");
+  assert.equal(charts.title, "榜单精选");
+  assert.equal(charts.playlists[0].tracks[0].name, "榜一");
+  assert.equal(charts.playlists[0].description, "每天更新");
+  // 私人雷达大卡今天的第一首做副标题
+  const modes = home.sections.find((s) => s.style === "modes").modes;
+  const personalRadar = modes.find((m) => m.playlist === "3136952023");
+  assert.equal(personalRadar.subtitle, "今天从「雷达第一首」听起");
+  // 私人漫游在小行
+  assert.ok(modes.some((m) => m.station === "roam"));
+});
+
+test("首页推荐流失败时退回个性化歌单，未登录不请求 feed", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42", name: "测试用户" });
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/homepage/block/page")) return { code: 500 };
+    if (payload.limit === 24) return { code: 200, result: [{ id: 86, name: "大卡一", picUrl: "", creator: {} }, { id: 87, name: "大卡二", picUrl: "", creator: {} }, { id: 88, name: "推荐歌单", picUrl: "", creator: {} }] };
+    if (payload.uid) return { code: 200, playlist: [] };
+    if (payload.limit === 50) return { code: 200, data: { list: [] } };
+    return { code: 200, data: {} };
+  };
+  const home = await r.plugin.home();
+  const shelf = home.sections.find((s) => s.style === "shelf");
+  assert.equal(shelf.playlists[0].id, "88");
+
+  const guest = await runtime("zh-CN");
+  guest.env.reply = (payload) => {
+    if (payload.limit === 24) return { code: 200, result: [] };
+    return { code: 200 };
+  };
+  const guestHome = await guest.plugin.home();
+  assert.ok(guestHome.sections.every((s) => s.style === "shelf" || s.links));
+  assert.ok(!guest.requests.some((q) => String(q.url).endsWith("/eapi/homepage/block/page")));
+});
+
+test("私人漫游电台不需要 seed，未登录报错", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42", name: "测试用户" });
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/v1/radio/get")) {
+      return { code: 200, data: [{ id: 9, name: "漫游一", ar: [], al: {}, dt: 1000 }] };
+    }
+    return { code: 200 };
+  };
+  const page = await r.plugin.station({ id: "roam" });
+  assert.equal(page.tracks[0].name, "漫游一");
+  assert.equal(page.more, true);
+  const guest = await runtime("zh-CN");
+  await assert.rejects(guest.plugin.station({ id: "roam" }), (e) => e.code === "signIn");
 });

@@ -351,6 +351,8 @@ export async function like({ id: value, on }) {
 
 // 心动模式：接着当前歌曲继续推荐。接口只认「我喜欢的音乐」歌单作为上下文，seed 是接着哪首放。
 const HEARTBEAT = "heartbeat";
+const ROAM = "roam";
+const PERSONAL_RADAR = "3136952023"; // 私人雷达歌单：官方的个性化雷达入口
 
 async function heartbeatSeed() {
   try {
@@ -365,6 +367,14 @@ async function heartbeatSeed() {
 }
 
 export async function station({ id: value = "", seed = "" }) {
+  // 私人漫游：客户端的私人 FM，不需要 seed，翻页即换一批。
+  if (String(value).split(":")[0] === ROAM) {
+    requireAccount();
+    const j = await api("/api/v1/radio/get", {});
+    const tracks = (j.data || []).filter((x) => x?.id).map((x) => model.track(x, x.privilege));
+    if (!tracks.length) fail("unavailable", "私人漫游暂时没有可推荐的歌曲");
+    return { tracks, more: true };
+  }
   if (String(value).split(":")[0] !== HEARTBEAT) fail("unsupported", "不支持这个电台");
   const user = requireAccount();
   const explicit = Boolean(seed);
@@ -415,6 +425,56 @@ export async function recent() {
   return (j.data?.list || []).filter((x) => x.data?.id).map((x) => model.track(x.data));
 }
 
+// 首页结构照网易云客户端：/api/homepage/block/page 的推荐流打底，
+// 再补客户端首页有而 feed 里没有的（每日推荐、私人雷达、榜单精选）。
+async function feedBlocks() {
+  const j = await api("/api/homepage/block/page", { refresh: false, cursor: "" });
+  return j.data?.blocks || [];
+}
+
+const feedResources = (b) => (b.creatives || []).flatMap((c) => c.resources || []);
+const feedTitle = (b) => ((b.uiElement?.subTitle?.title) || "").trim();
+
+function feedPlaylist(r, split = false) {
+  const ui = r.uiElement || {};
+  const ext = r.resourceExtInfo || {};
+  const raw = (ui.mainTitle?.title) || "";
+  const s = String(raw).trim();
+  const i = s.indexOf("|");
+  const [name, subtitle] = split && i > 0 ? [s.slice(0, i).trim(), s.slice(i + 1).trim()] : [s, ""];
+  return {
+    id: String(r.resourceId), name, subtitle,
+    imageUrl: String(ui.image?.imageUrl || "").replace(/^http:\/\//, "https://"),
+    plays: ext.playCount || 0,
+  };
+}
+
+function feedSong(r) {
+  const ext = r.resourceExtInfo || {};
+  const song = ext.songData || ext.song;
+  if (!song) return null;
+  const track = model.track(song, ext.songPrivilege);
+  if (!track.album.imageUrl) {
+    track.album = { ...track.album, imageUrl: String(r.uiElement?.image?.imageUrl || "").replace(/^http:\/\//, "https://") };
+  }
+  return track;
+}
+
+// 客户端首页的「按你口味推荐」雷达歌单用feed里给的名字；官方账号下其余的雷达补齐。
+const OFFICIAL_RADAR_OWNER = "1463586082";
+let radarCache = null;
+function officialRadars() {
+  if (!radarCache) {
+    radarCache = api("/api/user/playlist", { uid: OFFICIAL_RADAR_OWNER, limit: 1000, offset: 0 })
+      .then((r) => (r.playlist || []).filter((p) => /雷达/.test(p.name)))
+      .catch((e) => {
+        radarCache = null;
+        throw e;
+      });
+  }
+  return radarCache;
+}
+
 export async function home() {
   const j = await api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 });
   const sections = [];
@@ -438,6 +498,8 @@ export async function home() {
       const tracks = (await recent()).slice(0, 50);
       if (tracks.length) extra.push({ title: t("最近播放"), subtitle: t("接着上次的收听"), tracks });
     } catch (_) { /* 最近播放取不到就不放这一行 */ }
+    // 私人漫游：客户端首页的常驻入口。
+    extra.push({ title: t("私人漫游"), subtitle: t("根据你的口味无限推荐"), station: ROAM });
 
     const heroes = [];
     let daily = false;
@@ -451,6 +513,20 @@ export async function home() {
     } catch (e) {
       if (e.code === "signIn") throw e;
     }
+    // 私人雷达：和客户端一样用大卡，今天的第一首做副标题。
+    try {
+      const radar = await api("/api/v6/playlist/detail", { id: PERSONAL_RADAR, n: 1000, s: 0 });
+      const p = radar.playlist;
+      if (p) {
+        const first = (p.tracks || [])[0];
+        heroes.push({
+          title: t("私人雷达"),
+          subtitle: first ? t("今天从「{name}」听起", { name: first.name || "" }) : t("每天更新 35 首"),
+          playlist: PERSONAL_RADAR,
+          imageUrl: String(p.coverImgUrl || "").replace(/^http:\/\//, "https://"),
+        });
+      }
+    } catch (_) { /* 雷达取不到就用推荐歌单补位 */ }
     const playlists = (j.result || []).map((x) => model.playlist(x, currentId()));
     while (heroes.length < 2 && featured < playlists.length) {
       const p = playlists[featured++];
@@ -459,11 +535,76 @@ export async function home() {
     while (heroes.length < 2 && extra.length) heroes.push(extra.shift());
     sections.push({ style: "modes", modes: [...heroes, { title: t("心动模式"), subtitle: t("接着当前歌曲继续推荐"), station: HEARTBEAT }, ...extra] });
     if (!daily) sections.push({ title: t("每日推荐"), links: [{ title: t("每日推荐歌曲"), page: "daily", subtitle: t("根据你的听歌喜好更新") }] });
-    sections.push({ title: t("推荐歌单"), style: "shelf", playlists: (j.result || []).slice(featured).map((x) => model.playlist(x, currentId())) });
+
+    // 推荐流：推荐歌单、为你推荐的歌曲、雷达歌单，顺序照客户端首页。
+    let feed = [];
+    try {
+      feed = await feedBlocks();
+    } catch (_) { /* feed 失败时退回个性化歌单 */ }
+    const by = new Map(feed.map((b) => [b.blockCode, b]));
+    const rcmd = by.get("HOMEPAGE_BLOCK_PLAYLIST_RCMD");
+    const seen = new Set();
+    const lists = [
+      ...(rcmd ? feedResources(rcmd).map((r) => feedPlaylist(r)) : []),
+      ...playlists.slice(featured),
+    ].filter((p) => p.id && !seen.has(String(p.id)) && seen.add(String(p.id)));
+    if (lists.length) sections.push({ title: t("推荐歌单"), style: "shelf", playlists: lists.slice(0, 24) });
+
+    const style = by.get("HOMEPAGE_BLOCK_STYLE_RCMD");
+    if (style) {
+      const raw = feedResources(style).map(feedSong).filter(Boolean);
+      try {
+        const hydrated = await details([...new Set(raw.map((x) => x.id))]);
+        const full = new Map(hydrated.filter((x) => x.name && x.name !== t("歌曲暂不可用")).map((x) => [x.id, x]));
+        const tracks = raw.map((x) => full.get(x.id) || x);
+        if (tracks.length) sections.push({ title: feedTitle(style) || t("为你推荐"), style: "songs", tracks: tracks.slice(0, 24) });
+      } catch (_) {
+        if (raw.length) sections.push({ title: feedTitle(style) || t("为你推荐"), style: "songs", tracks: raw.slice(0, 24) });
+      }
+    }
+
+    const mgc = by.get("HOMEPAGE_BLOCK_MGC_PLAYLIST");
+    let radars = [];
+    try {
+      radars = await officialRadars();
+    } catch (_) { /* 官方雷达取不到就只放 feed 里的 */ }
+    const radarSeen = new Set();
+    const radarLists = [
+      ...(mgc ? feedResources(mgc).map((r) => feedPlaylist(r, true)) : []),
+      ...radars.map((p) => {
+        const s = String(p.name || "").trim();
+        const i = s.indexOf("|");
+        return {
+          id: String(p.id),
+          name: i > 0 ? s.slice(0, i).trim() : s,
+          subtitle: i > 0 ? s.slice(i + 1).trim() : "",
+          imageUrl: String(p.coverImgUrl || "").replace(/^http:\/\//, "https://"),
+          plays: p.playCount || 0,
+        };
+      }),
+    ].filter((p) => p.id && !radarSeen.has(String(p.id)) && radarSeen.add(String(p.id)));
+    if (radarLists.length) sections.push({ title: (mgc && feedTitle(mgc)) || t("雷达歌单"), style: "shelf", playlists: radarLists });
   } else {
     sections.push({ title: t("推荐歌单"), style: "shelf", playlists: (j.result || []).map((x) => model.playlist(x, currentId())) });
   }
-  sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "charts" }, { title: t("最新专辑"), page: "new-albums" }, { title: t("热门歌单"), page: "playlists:全部:0" }] });
+  // 榜单精选：客户端首页的歌单榜前几名，前三名可见。
+  try {
+    const tops = await api("/api/toplist/detail");
+    const charts = (tops.list || [])
+      .filter((x) => x.tracks && x.tracks.length)
+      .slice(0, 4)
+      .map((x) => ({
+        ...model.playlist(x, currentId()),
+        description: x.updateFrequency || "",
+        tracks: x.tracks.slice(0, 3).map((song, i) => ({
+          id: `${x.id}-${i}`,
+          name: song.first || "",
+          artists: [{ id: "", name: song.second || "" }],
+        })),
+      }));
+    if (charts.length) sections.push({ title: t("榜单精选"), style: "charts", playlists: charts });
+  } catch (_) { /* 榜单取不到就省略 */ }
+  sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "chart" }, { title: t("最新专辑"), page: "new-albums" }, { title: t("歌单广场"), page: "square" }] });
   return { title: t("网易云音乐"), sections };
 }
 
